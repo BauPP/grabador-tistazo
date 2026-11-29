@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Grabador Tistazo</title>
+<style>
+/* VOICE: herramienta de estudio, directa · IDEA: teleprompter de cabina · TYPE: Inter grande · COLOUR: morado Tistazo + amarillo + rojo REC */
+:root{--bg:#1d1640;--card:#2a2158;--ink:#fff;--mut:#b9b2dd;--y:#ffc93c;--r:#ff4d5e;--g:#3ddc97}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:14px 14px 120px}
+h1{font-size:22px;margin:4px 0 10px}h1 b{color:var(--y)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,textarea,select{width:100%;background:#120c2a;color:var(--ink);border:2px solid #4a3d8f;border-radius:12px;padding:12px;font:16px system-ui}
+textarea{min-height:150px}
+button{font:700 16px system-ui;border:0;border-radius:14px;padding:14px 16px;min-height:52px;cursor:pointer;color:#1b1530;background:var(--y)}
+button.ghost{background:#3a2f78;color:#fff}button.rec{background:var(--r);color:#fff}button.ok{background:var(--g)}
+button:disabled{opacity:.4}
+.card{background:var(--card);border-radius:18px;padding:14px;margin:12px 0}
+.mut{color:var(--mut);font-size:14px}
+#prompter{font-size:30px;line-height:1.3;font-weight:800;min-height:180px;padding:18px;border-radius:18px;background:#120c2a;margin:10px 0}
+#prompter.on{outline:4px solid var(--r)}
+#lines{list-style:none;margin:0;padding:0}
+#lines li{display:flex;gap:10px;align-items:flex-start;padding:10px;border-radius:12px;margin:6px 0;background:#231b4c}
+#lines li.cur{outline:3px solid var(--y)}
+#lines li .n{flex:none;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:#3a2f78;font-weight:800;font-size:14px}
+#lines li.done .n{background:var(--g);color:#1b1530}
+#lines li p{margin:0;font-size:15px;flex:1}
+#meter{height:12px;border-radius:6px;background:#120c2a;overflow:hidden}#meter i{display:block;height:100%;width:0;background:var(--g)}
+.bar{position:fixed;left:0;right:0;bottom:0;background:#120c2acc;backdrop-filter:blur(8px);padding:10px 14px;display:grid;grid-template-columns:1fr 1.6fr 1fr;gap:8px}
+#msg{min-height:22px}
+</style></head><body>
+<h1>🎙️ Grabador <b>Tistazo</b></h1>
+
+<div class="card" id="setup">
+  <label class="mut">Elige el guion que vas a grabar</label>
+  <select id="pickScript"></select>
+  <div class="row" style="margin:10px 0 16px"><button id="go" style="flex:1">🎙️ Empezar a grabar</button></div>
+  <details><summary class="mut">Otro guion o modo libre</summary>
+  <label class="mut">Nombre del audio (el que dice «Audio:» en GRABAR.md)</label>
+  <input id="name" placeholder="ej. gtacaja" autocapitalize="off">
+  <p class="mut">Pega el guion: una línea o bloque por renglón. Los números del inicio se quitan solos.</p>
+  <textarea id="script" placeholder="1. Pagaste ochenta dólares por GTA 6…&#10;2. Rockstar lo confirmó…"></textarea>
+  <p class="mut">Si dejas el guion vacío, entras en <b>modo libre</b>: cada vez que grabas se crea una línea nueva.</p>
+  <div class="row" style="margin-top:10px"><button id="load">Cargar</button></div></details>
+</div>
+
+<div class="card" id="studio" hidden>
+  <div class="row" style="justify-content:space-between"><b id="pos">Línea 1 de 8</b><span class="mut" id="mode"></span></div>
+  <div id="prompter"></div>
+  <div id="meter"><i></i></div>
+  <div class="row" style="margin-top:10px"><button id="play" class="ghost" style="flex:1">🔊 Escuchar esta línea</button></div>
+  <p id="msg" class="mut"></p>
+  <ul id="lines"></ul>
+  <div class="row" style="margin-top:10px">
+    <button id="export" class="ok" disabled>✅ Enviar audio completo</button>
+    <button id="reset" class="ghost">Nuevo guion</button>
+  </div>
+  <p class="mut">Al enviar, toca <b>Drive</b> y elige la carpeta <b>«Tistazo - Audios»</b>. Se manda un archivo WAV sin pérdida (más un .json con los tiempos de cada línea).</p>
+  <input type="file" id="pick" accept="audio/*" capture hidden>
+</div>
+
+<div class="bar" id="bar" hidden>
+  <button id="prev" class="ghost">◀ Atrás</button>
+  <button id="rec" class="rec">● Grabar</button>
+  <button id="next" class="ghost">Sigue ▶</button>
+</div>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+let lines=[], takes=[], cur=0, free=false, ctx=null, stream=null, node=null, src=null, buf=[], recording=false, rate=48000, useMic=true, player=null;
+const esc=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const msg=t=>$('msg').textContent=t;
+
+// guardar avance en el navegador
+const DB='tistazo-rec';
+function idb(){return new Promise((ok,no)=>{try{const r=indexedDB.open(DB,1);r.onupgradeneeded=()=>r.result.createObjectStore('s');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)}catch(e){no(e)}})}
+async function save(){try{const d=await idb();const tx=d.transaction('s','readwrite');tx.objectStore('s').put({name:$('name').value,free,lines,takes:takes.map(t=>t?{rate:t.rate,data:t.data}:null),cur},'state')}catch(e){}}
+async function restore(){try{const d=await idb();const r=d.transaction('s').objectStore('s').get('state');r.onsuccess=()=>{const s=r.result;if(s&&s.lines&&s.lines.length){$('name').value=s.name||'';free=!!s.free;lines=s.lines;takes=s.takes||[];cur=s.cur||0;open()}}}catch(e){}}
+
+function open(){$('setup').hidden=true;$('studio').hidden=false;$('bar').hidden=false;render()}
+function render(){
+  $('pos').textContent=`Línea ${cur+1} de ${lines.length}`;
+  $('prompter').textContent=lines[cur]||'';
+  $('lines').innerHTML=lines.map((l,i)=>`<li data-i="${i}" class="${i===cur?'cur':''} ${takes[i]?'done':''}"><span class="n">${takes[i]?'✓':i+1}</span><p>${esc(l)}</p></li>`).join('');
+  $('play').disabled=!takes[cur];$('prev').disabled=cur===0;$('next').disabled=cur>=lines.length-1;
+  $('export').disabled=!(free?takes.some(Boolean):(lines.length&&takes.every(Boolean)));
+  $('rec').textContent=recording?'■ Parar':(takes[cur]?'↺ Repetir línea':'● Grabar');
+  $('mode').textContent=useMic?'Micrófono directo · WAV sin pérdida':'Modo grabadora del celular';
+  document.querySelector('#lines li.cur')?.scrollIntoView({block:'nearest'});
+}
+
+let GUIONES=[];
+const fillPick=()=>{$('pickScript').innerHTML=GUIONES.map((g,i)=>`<option value="${i}">${esc(g.titulo)} · ${esc(g.audio)}</option>`).join('')};
+fetch('guiones.json?'+Date.now(),{cache:'no-store'}).then(r=>r.json()).then(g=>{GUIONES=g;fillPick()}).catch(()=>{$('pickScript').innerHTML='<option>No pude cargar los guiones (revisa internet)</option>'});
+$('go').onclick=()=>{const g=GUIONES[+$('pickScript').value];if(!g)return;$('name').value=g.audio;lines=g.lineas.map(l=>l.replace(/\*\(pausa\)\*/g,'… ').trim());takes=new Array(lines.length).fill(null);cur=0;free=false;save();open();msg('Toca Grabar, lee la línea y para. Si te equivocas, repites solo esa.')};
+$('load').onclick=()=>{
+  const name=($('name').value.trim().toLowerCase().replace(/[^a-z0-9_-]/g,''))||'audio';
+  $('name').value=name;
+  lines=$('script').value.split(/\n+/).map(s=>s.replace(/^\s*\d+[.)]\s*/,'').replace(/\*\(pausa\)\*/g,'… ').trim()).filter(Boolean);
+  free=!lines.length; if(free) lines=['Línea 1 (modo libre: lee lo que quieras)'];
+  takes=new Array(lines.length).fill(null);cur=0;save();open();msg('Toca Grabar, lee la línea y toca Parar. Si te equivocas, repites solo esa.');
+};
+$('reset').onclick=()=>{if(recording)return;lines=[];takes=[];cur=0;save();$('studio').hidden=true;$('bar').hidden=true;$('setup').hidden=false};
+$('lines').onclick=e=>{const li=e.target.closest('li');if(!li||recording)return;cur=+li.dataset.i;save();render()};
+$('prev').onclick=()=>{if(recording)return;cur=Math.max(0,cur-1);save();render()};
+$('next').onclick=()=>{if(recording)return;cur=Math.min(lines.length-1,cur+1);save();render()};
+
+async function startMic(){
+  ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();await ctx.resume();rate=ctx.sampleRate;
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+  src=ctx.createMediaStreamSource(stream);node=ctx.createScriptProcessor(4096,1,1);buf=[];
+  node.onaudioprocess=e=>{const d=e.inputBuffer.getChannelData(0);buf.push(new Float32Array(d));let m=0;for(let i=0;i<d.length;i+=32)m=Math.max(m,Math.abs(d[i]));$('meter').firstChild.style.width=Math.min(100,m*140)+'%'};
+  src.connect(node);node.connect(ctx.destination);
+}
+function stopMic(){node&&node.disconnect();src&&src.disconnect();stream&&stream.getTracks().forEach(t=>t.stop());$('meter').firstChild.style.width='0';
+  const n=buf.reduce((a,b)=>a+b.length,0),out=new Float32Array(n);let o=0;for(const b of buf){out.set(b,o);o+=b.length}
+  return trim(out,rate)}
+// quita silencio largo al inicio y al final (deja 0.15 s)
+function trim(d,r){const th=0.012,pad=Math.floor(r*.15);let a=0,b=d.length-1;while(a<b&&Math.abs(d[a])<th)a++;while(b>a&&Math.abs(d[b])<th)b--;
+  // el toque de Parar suena al final: recorta 0.12 s extra
+  b=Math.max(a,b-Math.floor(r*.12));return {rate:r,data:d.slice(Math.max(0,a-pad),Math.min(d.length,b+pad))}}
+
+$('rec').onclick=async()=>{
+  if(!useMic){$('pick').click();return}
+  if(!recording){
+    try{await startMic();recording=true;$('prompter').classList.add('on');msg('Grabando… lee con energía 🔥');render()}
+    catch(e){useMic=false;msg('Este navegador no deja usar el micrófono aquí. Uso la grabadora del celular: graba la línea y acepta.');render();$('pick').click()}
+  }else{
+    const t=stopMic();recording=false;$('prompter').classList.remove('on');
+    if(t.data.length<rate*.3){msg('No se escuchó nada. Intenta otra vez.');render();return}
+    const done=cur;takes[cur]=t;if(free&&cur===lines.length-1){lines.push(`Línea ${lines.length+1} (modo libre)`);takes.push(null)}let next=takes.findIndex((x,i)=>!x&&i>cur);if(next<0)next=takes.findIndex(x=>!x);if(next>=0)cur=next;save();
+    msg(next>=0?`✓ Línea ${done+1} guardada. Sigue la línea ${cur+1}.`:'✓ ¡Todas las líneas listas! Toca «Enviar audio completo».');render();
+  }
+};
+$('pick').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
+  try{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();const ab=await f.arrayBuffer();const au=await ctx.decodeAudioData(ab);
+    const d=au.getChannelData(0);const done=cur;takes[cur]=trim(new Float32Array(d),au.sampleRate);if(free&&cur===lines.length-1){lines.push(`Línea ${lines.length+1} (modo libre)`);takes.push(null)}
+    let next=takes.findIndex((x,i)=>!x&&i>cur);if(next<0)next=takes.findIndex(x=>!x);if(next>=0)cur=next;save();
+    msg(next>=0?`✓ Línea ${done+1} guardada. Sigue la línea ${cur+1}: toca Grabar.`:'✓ ¡Todas las líneas listas! Toca «Enviar audio completo».');render()}catch(err){msg('No pude leer ese audio. Prueba otra vez.')}};
+
+$('play').onclick=()=>{const t=takes[cur];if(!t)return;try{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();player&&player.stop();
+  const b=ctx.createBuffer(1,t.data.length,t.rate);b.copyToChannel(t.data,0);player=ctx.createBufferSource();player.buffer=b;player.connect(ctx.destination);player.start()}catch(e){}};
+
+function wav(data,r){const n=data.length,b=new ArrayBuffer(44+n*2),v=new DataView(b);const w=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  w(0,'RIFF');v.setUint32(4,36+n*2,true);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,r,true);v.setUint32(28,r*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++){const s=Math.max(-1,Math.min(1,data[i]));v.setInt16(44+i*2,s<0?s*0x8000:s*0x7fff,true)}return new Blob([b],{type:'audio/wav'})}
+function resample(t,r){if(t.rate===r)return t.data;const k=t.rate/r,n=Math.floor(t.data.length/k),o=new Float32Array(n);for(let i=0;i<n;i++){const x=i*k,j=Math.floor(x),f=x-j;o[i]=(t.data[j]||0)*(1-f)+(t.data[j+1]||0)*f}return o}
+
+$('export').onclick=async()=>{
+  const keep=takes.map((t,i)=>[t,i]).filter(x=>x[0]);const r=48000,gap=Math.floor(r*.6),parts=keep.map(x=>resample(x[0],r));let n=parts.reduce((a,p)=>a+p.length+gap,0);
+  const all=new Float32Array(n),marks=[];let o=0;parts.forEach((p,i)=>{marks.push({linea:i+1,inicio:+(o/r).toFixed(3),fin:+((o+p.length)/r).toFixed(3),texto:lines[keep[i][1]]});all.set(p,o);o+=p.length+gap});
+  const name=$('name').value||'audio';
+  const fw=new File([wav(all,r)],name+'.wav',{type:'audio/wav'}),fj=new File([JSON.stringify({audio:name,lineas:marks},null,1)],name+'.json',{type:'application/json'});
+  try{if(navigator.canShare&&navigator.canShare({files:[fw,fj]})){await navigator.share({files:[fw,fj],title:name});msg('¡Enviado! Elige la carpeta «Tistazo - Audios» en Drive.');return}}catch(e){if(e.name==='AbortError')return}
+  // si no se puede compartir: descargar
+  for(const f of [fw,fj]){const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;document.body.appendChild(a);a.click();a.remove()}
+  msg('Se descargaron '+name+'.wav y '+name+'.json. Súbelos a la carpeta «Tistazo - Audios» de Drive.');
+};
+restore();
+}
+</script>
+</body></html>
